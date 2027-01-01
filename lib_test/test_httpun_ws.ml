@@ -274,6 +274,155 @@ module Websocket = struct
     Alcotest.(check bool) "handler called" true !handler_called;
     Alcotest.(check int) "parsed entire frame" 8 next_chunk_parsed
 
+  module Closing = struct
+    module Server_connection = Httpun_ws.Server_connection
+    module Payload = Httpun_ws.Payload
+
+    (* Frames of a client have a mask. It is zero here to keep them readable. *)
+    let text = "\129\130\000\000\000\000hi"
+    let binary = "\130\130\000\000\000\000hi"
+    let ping = "\137\128\000\000\000\000"
+    let close = "\136\130\000\000\000\000\003\232"
+
+    type peer =
+      { t : Server_connection.t
+      ; wsd : Wsd.t
+      ; frames : Opcode.t list ref
+      ; eofs : int ref
+      }
+
+    let server ?(on_close = fun _wsd _payload -> ()) () =
+      let wsd = ref None
+      and frames = ref []
+      and eofs = ref 0 in
+      let t =
+        Server_connection.create_websocket (fun w ->
+          wsd := Some w;
+          let frame ~opcode ~is_fin:_ ~len:_ payload =
+            frames := opcode :: !frames;
+            if opcode = `Connection_close then on_close w payload
+          in
+          { Websocket_connection.frame; eof = (fun ?error:_ () -> incr eofs) })
+      in
+      { t; wsd = Option.get !wsd; frames; eofs }
+
+    let answer wsd _payload = Wsd.close ~code:`Normal_closure wsd
+
+    let feed { t; _ } data =
+      let len = String.length data in
+      let bs = Bigstringaf.of_string ~off:0 ~len data in
+      let read = Server_connection.read t bs ~off:0 ~len in
+      Alcotest.(check int) "reads everything" len read
+
+    let next label expected { t; _ } =
+      let operation =
+        match Server_connection.next_read_operation t with
+        | `Read -> "read"
+        | `Yield -> "yield"
+        | `Close -> "close"
+      in
+      Alcotest.(check string) label expected operation
+
+    let ended { frames; eofs; _ } expected =
+      let opcodes = Alcotest.list Testable.opcode in
+      Alcotest.check opcodes "every frame once" expected (List.rev !frames);
+      Alcotest.(check int) "the end is told once" 1 !eofs
+
+    let test_server_closes_first () =
+      let peer = server () in
+      Wsd.close ~code:`Normal_closure peer.wsd;
+      next "waits for the close frame of the client" "read" peer;
+      feed peer text;
+      next "which can send something before that" "read" peer;
+      feed peer close;
+      next "then the connection ends" "close" peer;
+      next "and stays so" "close" peer;
+      ended peer [ `Text; `Connection_close ]
+
+    let test_client_closes_first () =
+      let peer = server ~on_close:answer () in
+      feed peer close;
+      next "ends once the handler has answered" "close" peer;
+      ended peer [ `Connection_close ]
+
+    (* They can all come in one read. *)
+    let test_frames_before_it () =
+      let frames = text ^ binary ^ ping ^ close in
+      let expected = [ `Text; `Binary; `Ping; `Connection_close ] in
+      let peer = server ~on_close:answer () in
+      feed peer frames;
+      next "the client closes first" "close" peer;
+      ended peer expected;
+      let peer = server () in
+      Wsd.close ~code:`Normal_closure peer.wsd;
+      feed peer frames;
+      next "the server closes first" "close" peer;
+      ended peer expected
+
+    (* A frame can begin in one read and end in the next one. *)
+    let test_two_parts () =
+      let closes on_close =
+        let peer = server ~on_close () in
+        Wsd.close ~code:`Normal_closure peer.wsd;
+        feed peer (String.sub close 0 6);
+        next "reads the rest of the frame" "read" peer;
+        feed peer (String.sub close 6 2);
+        next "then the connection ends" "close" peer;
+        ended peer [ `Connection_close ]
+      in
+      closes (fun _wsd _payload -> ());
+      closes (fun _wsd payload -> Payload.close payload)
+
+    (* No client may do that, but the connection has to end all the same. *)
+    let test_something_after_it () =
+      let peer = server () in
+      Wsd.close ~code:`Normal_closure peer.wsd;
+      feed peer (close ^ String.sub close 0 6);
+      next "does not wait for the rest" "close" peer;
+      ended peer [ `Connection_close; `Connection_close ]
+
+    (* The client can hang up before the application has answered. *)
+    let test_no_answer () =
+      let peer = server () in
+      feed peer close;
+      next "goes on reading" "read" peer;
+      let (_ : int) =
+        Server_connection.read_eof peer.t Bigstringaf.empty ~off:0 ~len:0
+      in
+      next "until the client hangs up" "close" peer;
+      ended peer [ `Connection_close ]
+
+    (* The server ends the connection, so a client reads until then. *)
+    let test_client_waits () =
+      let wsd = ref None in
+      let t =
+        Client_connection.create (fun w ->
+          wsd := Some w;
+          let frame ~opcode:_ ~is_fin:_ ~len:_ _payload = () in
+          { Websocket_connection.frame; eof = (fun ?error:_ () -> ()) })
+      in
+      let reads_on data =
+        let read = read_frame t data in
+        Alcotest.(check int) "reads everything" (String.length data) read;
+        match Client_connection.next_read_operation t with
+        | `Read -> ()
+        | `Yield | `Close -> Alcotest.fail "a client has to read until the end"
+      in
+      Wsd.close ~code:`Normal_closure (Option.get !wsd);
+      reads_on "\136\002";
+      reads_on "\003\232"
+
+    let tests =
+      [ "the server closes first", `Quick, test_server_closes_first
+      ; "the client closes first", `Quick, test_client_closes_first
+      ; "frames before it", `Quick, test_frames_before_it
+      ; "a close frame in two parts", `Quick, test_two_parts
+      ; "something after it", `Quick, test_something_after_it
+      ; "no answer", `Quick, test_no_answer
+      ; "a client waits", `Quick, test_client_waits
+      ]
+  end
+
   let tests =
     [ "reading ping frame", `Quick, test_reading_ping_frame
     ; "reading close frame", `Quick, test_reading_close_frame
@@ -286,4 +435,5 @@ let () =
     "httpun-ws unit tests"
     [ "websocket frame parsing", Websocket.Parser.tests
     ; "reading", Websocket.tests
+    ; "closing", Websocket.Closing.tests
     ]

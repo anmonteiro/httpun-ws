@@ -139,6 +139,7 @@ module Reader = struct
     { parser : unit Angstrom.t
     ; mutable parse_state : 'error parse_state
     ; mutable closed : bool
+    ; mutable close_received : bool
     ; mutable wakeup : Optional_thunk.t
     }
 
@@ -153,7 +154,7 @@ module Reader = struct
       let buf = Bigstringaf.create 0x1000 in
       skip_many
         ( frame <* commit >>= fun frame ->
-          let { payload_length; _ } = frame in
+          let { opcode; payload_length; _ } = frame in
           let payload =
             match payload_length with
             | 0 -> Payload.create_empty ()
@@ -164,18 +165,25 @@ module Reader = struct
                   (Optional_thunk.some (fun () -> wakeup (Lazy.force t)))
           in
           frame_handler frame payload;
-          payload_parser frame payload )
+          payload_parser frame payload >>| fun () ->
+          match opcode with
+          | `Connection_close -> (Lazy.force t).close_received <- true
+          | _ -> () )
     and t =
       lazy
         { parser = parser t
         ; parse_state = Done
         ; closed = false
+        ; close_received = false
         ; wakeup = Optional_thunk.none
         }
     in
     Lazy.force t
 
   let is_closed t = t.closed
+
+  (* Whether the peer has sent a whole close frame. *)
+  let close_received t = t.close_received
 
   let on_wakeup t k =
     if is_closed t

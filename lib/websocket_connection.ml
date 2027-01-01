@@ -74,11 +74,15 @@ let advance_frame_queue t =
 
 let rec _next_read_operation t =
   match Queue.peek t.frame_queue with
-  | _, payload ->
+  | { Parse.opcode; _ }, payload ->
     (match Payload.input_state payload with
     | Wait ->
       (match Reader.next t.reader with
       | (`Error _ | `Close) as operation -> operation
+      | `Read when opcode = `Connection_close ->
+        (* The connection cannot end without the rest of this frame, even if the
+           application does not ask for it. *)
+        `Read
       | _ -> `Yield)
     | Ready -> Reader.next t.reader
     | Complete ->
@@ -107,10 +111,36 @@ let rec _next_read_operation t =
     | _ -> ());
     next
 
+let client_has_closed t =
+  match t.wsd.Wsd.mode with
+  | `Server -> Reader.close_received t.reader
+  | `Client _ -> false
+
+(* Hands over every frame that has been read completely. *)
+let rec drain_frame_queue t =
+  match Queue.peek t.frame_queue with
+  | _, payload when Payload.is_closed payload ->
+    advance_frame_queue t;
+    drain_frame_queue t
+  | _ -> ()
+  | exception Queue.Empty -> ()
+
 let next_read_operation t =
+  (* Nothing has to follow the close frame of the client, so the application has
+     to see it before the next read. *)
+  if client_has_closed t then drain_frame_queue t;
   match _next_read_operation t with
   | `Error (`Parse (_, message)) ->
     set_error_and_handle t (`Exn (Failure message));
+    `Close
+  | (`Read | `Yield) when client_has_closed t && Wsd.is_closed t.wsd ->
+    (* From RFC6455§5.5.1:
+     *   After both sending and receiving a Close message, an endpoint considers
+     *   the WebSocket connection closed and MUST close the underlying TCP
+     *   connection. The server MUST close the underlying TCP connection
+     *   immediately. *)
+    shutdown_reader t;
+    t.eof ();
     `Close
   | `Read -> `Read
   | (`Yield | `Close) as operation -> operation
